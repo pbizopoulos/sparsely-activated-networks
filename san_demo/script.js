@@ -401,6 +401,7 @@ const activationFunctionArray = ["none", "extrema"],
     sgd: tf.train.sgd,
   },
   reconstructionColor = "#ff7f0e",
+  referencePoints = new Map(),
   referenceFunctionArray = ["absolute topk", "subsample bilinear", "subsample nn"],
   resizeFunctionObject = { bilinear: tf.image.resizeBilinear, nn: tf.image.resizeNearestNeighbor },
   width = 150;
@@ -414,13 +415,8 @@ let epoch = 0,
   neuronArray = Array.from({ length: neuronMaxNum }).fill(),
   neuronCurrentIndex = 0,
   optimizerKey = d3.select("#optimizer-select").property("value"),
-  referenceAction,
-  referenceArray,
   referenceFunction,
-  referenceReconstructionLoss,
-  referenceReupsampledReconstructionLossArray,
-  sampleFirstCurrent = 0,
-  zeroReconstructionLoss;
+  sampleFirstCurrent = 0;
 function addNeuronKernelWeightAndVisualizations(index) {
   tf.tidy(() => {
     switch (neuronArray[index].kernel.initialization) {
@@ -522,97 +518,71 @@ function extrema1d(x) {
     peaksValleys = tf.logicalOr(peaks, valleys);
   return tf.mul(peaksValleys, x);
 }
-function generateAndProcessReference() {
-  tf.dispose(referenceArray);
-  tf.dispose(referenceReupsampledReconstructionLossArray);
-  tf.tidy(() => {
-    referenceArray = [tf.keep(tf.zerosLike(input.data))];
-    const referenceDescriptionLengthArray = [0],
-      referenceReconstructionLossArray = [
-        lossFunctionObject[lossFunctionKey](input.data, tf.zerosLike(input.data)).dataSync(),
-      ],
-      step = 20;
-    for (let i = step; i < input.data.size; i += step) {
-      let downsampled, reference;
-      const sorted = tf.topk(input.data.abs().squeeze(-1), i);
-      switch (referenceFunction) {
-        case "absolute topk": {
-          reference = tf
-            .scatterND(sorted.indices, tf.gather(input.data, sorted.indices).squeeze(-1), [
-              input.data.size,
-            ])
-            .expandDims(-1)
-            .expandDims(-1);
-          break;
-        }
-        case "subsample bilinear": {
-          downsampled = tf.image.resizeBilinear(input.data.expandDims(-1), [i, 1]);
-          reference = tf.image.resizeBilinear(downsampled, input.data.shape);
-          break;
-        }
-        case "subsample nn": {
-          downsampled = tf.image.resizeNearestNeighbor(input.data.expandDims(-1), [i, 1]);
-          reference = tf.image.resizeNearestNeighbor(downsampled, input.data.shape);
-          break;
-        }
-      }
-      referenceArray.push(tf.keep(reference));
-      referenceDescriptionLengthArray.push(i);
-      referenceReconstructionLossArray.push(
-        lossFunctionObject[lossFunctionKey](input.data.expandDims(-1), reference).dataSync(),
-      );
-    }
-    referenceArray.push(tf.keep(input.data));
-    referenceDescriptionLengthArray.push(input.data.size - 1);
-    referenceReconstructionLossArray.push(new Float32Array([0]));
-    referenceReupsampledReconstructionLossArray = tf.keep(
-      tf.image.resizeBilinear(
-        tf.tensor(referenceReconstructionLossArray).expandDims(-1),
-        input.data.shape,
-        true,
-      ),
-    );
-    ndnlY.domain([0, 2 * referenceReupsampledReconstructionLossArray.dataSync()[0]]);
-    d3.select("#ndnl-path").attr(
-      "d",
-      ndnlLine(referenceReupsampledReconstructionLossArray.dataSync()),
-    );
-    d3.select("#reference-path").attr("d", null);
-    ndnlSvg.selectAll("#ndnl-reference-circle").remove();
-    ndnlSvg
-      .selectAll("#ndnl-reference-circle")
-      .data(referenceDescriptionLengthArray)
-      .enter()
-      .append("circle")
-      .attr("id", "ndnl-reference-circle")
-      .attr("fill", "cyan")
-      .attr("cx", (d) => ndnlX(d))
-      .attr("cy", (d) => ndnlY(referenceReupsampledReconstructionLossArray.dataSync()[d]))
-      .attr("r", 2)
-      .on("mouseover", (event) => {
-        d3.select("#reference-path").attr(
-          "d",
-          line(referenceArray[Math.round(event.currentTarget.__data__ / step)].dataSync()),
-        );
-      })
-      .on("mouseout", () => {
-        d3.select("#reference-path").attr("d", null);
-      });
-  });
-  referenceReconstructionLoss =
-    referenceReupsampledReconstructionLossArray.dataSync()[inputReconstructionDescriptionLength];
-  if (inputReconstructionDescriptionLength > input.size) {
-    referenceReconstructionLoss = 0;
+function measureReconstruction(reconstruction, extent) {
+  const lossFunction = lossFunctionObject[lossFunctionKey],
+    loss = lossFunction(input.data, reconstruction),
+    energy = lossFunction(reconstruction, tf.zerosLike(reconstruction)).dataSync()[0] * input.size,
+    residualEnergy = loss.dataSync()[0] * input.size;
+  return { loss, energy, residualEnergy, action: energy * extent + residualEnergy * input.size };
+}
+function referenceReconstruction(extent) {
+  if (extent === 0) return tf.zerosLike(input.data);
+  if (extent === input.size) return input.data;
+  if (referenceFunction === "absolute topk") {
+    const samples = input.data.squeeze(-1),
+      { indices } = tf.topk(samples.abs(), extent);
+    return tf.scatterND(indices, tf.gather(samples, indices), [input.size]).expandDims(-1);
   }
-  zeroReconstructionLoss = referenceReupsampledReconstructionLossArray.dataSync()[0] * input.size;
-  referenceAction =
-    zeroReconstructionLoss * inputReconstructionDescriptionLength +
-    referenceReconstructionLoss * input.size * input.size;
-  d3.select("#reference-action-text").text(referenceAction.toFixed(4));
-  d3.select("#reference-reconstruction-loss-text").text(
-    (referenceReconstructionLoss * input.size).toFixed(4),
-  );
-  d3.select("#reference-zero-reconstruction-loss-text").text(zeroReconstructionLoss.toFixed(4));
+  const resize =
+    referenceFunction === "subsample nn" ? tf.image.resizeNearestNeighbor : tf.image.resizeBilinear;
+  const downsampled = resize(input.data.expandDims(-1), [extent, 1]);
+  return resize(downsampled, input.data.shape).squeeze([-1]);
+}
+function getReferencePoint(extent) {
+  if (!referencePoints.has(extent)) {
+    const point = tf.tidy(() => {
+      const reconstruction = referenceReconstruction(extent),
+        { energy, residualEnergy, action } = measureReconstruction(reconstruction, extent);
+      return { extent, energy, residualEnergy, action, samples: reconstruction.dataSync() };
+    });
+    referencePoints.set(extent, point);
+  }
+  return referencePoints.get(extent);
+}
+function displayReferenceAction() {
+  const point = getReferencePoint(Math.min(inputReconstructionDescriptionLength, input.size));
+  d3.select("#reference-description-length-text").text(point.extent);
+  d3.select("#reference-reconstruction-energy-text").text(point.energy.toFixed(4));
+  d3.select("#reference-reconstruction-loss-text").text(point.residualEnergy.toFixed(4));
+  d3.select("#reference-action-text").text(point.action.toFixed(4));
+}
+function generateAndProcessReference() {
+  referencePoints.clear();
+  const points = [];
+  for (let extent = 0; extent < input.size; extent += 20) {
+    points.push(getReferencePoint(extent));
+  }
+  points.push(getReferencePoint(input.size));
+  ndnlY.domain([0, (2 * points[0].residualEnergy) / input.size]);
+  d3.select("#ndnl-path").attr("d", ndnlLine(points));
+  d3.select("#reference-path").attr("d", null);
+  ndnlSvg
+    .selectAll(".ndnl-reference-circle")
+    .data(points)
+    .join("circle")
+    .attr("class", "ndnl-reference-circle")
+    .attr("fill", "cyan")
+    .attr("cx", (point) => ndnlX(point.extent))
+    .attr("cy", (point) => ndnlY(point.residualEnergy / input.size))
+    .attr("r", 2)
+    .style("visibility", d3.select("#ndnl-path").style("visibility"))
+    .on("mouseover", (_event, point) => {
+      d3.select("#reference-path").attr("d", line(point.samples));
+    })
+    .on("mouseout", () => {
+      d3.select("#reference-path").attr("d", null);
+    });
+  displayReferenceAction();
 }
 function generateInputChannelData(index, motifDistancesInitialize, motifAmplitudesInitialize) {
   tf.dispose(input.channelArray[index].data);
@@ -870,35 +840,26 @@ function train() {
           inputReconstructionDescriptionLength += getNeuronDescriptionLength(i);
         }
       }
-      const inputReconstructionLoss = lossFunctionObject[lossFunctionKey](
-          input.data,
-          inputReconstruction,
-        ),
-        tmp = lossFunctionObject[lossFunctionKey](
-          inputReconstruction,
-          tf.zerosLike(inputReconstruction),
-        ).arraySync(),
-        action =
-          tmp * input.size * inputReconstructionDescriptionLength +
-          inputReconstructionLoss.arraySync() * input.size * input.size;
-      d3.select("#action-text").text(action.toFixed(4));
-      d3.select("#input-reconstruction-loss-text").text(
-        (input.size * inputReconstructionLoss.arraySync()).toFixed(4),
+      const { loss, energy, residualEnergy, action } = measureReconstruction(
+        inputReconstruction,
+        inputReconstructionDescriptionLength,
       );
+      d3.select("#action-text").text(action.toFixed(4));
+      d3.select("#input-reconstruction-loss-text").text(residualEnergy.toFixed(4));
       d3.select("#input-reconstruction-path").attr("d", line(inputReconstruction.arraySync()));
       d3.select("#ndnl-circle")
         .attr("cx", ndnlX(inputReconstructionDescriptionLength))
-        .attr("cy", ndnlY(inputReconstructionLoss.arraySync()));
+        .attr("cy", ndnlY(residualEnergy / input.size));
       d3.select("#ndnl-line")
         .attr("x1", ndnlX(inputReconstructionDescriptionLength))
         .attr("y1", ndnlY(0))
         .attr("x2", ndnlX(inputReconstructionDescriptionLength))
-        .attr("y2", ndnlY(inputReconstructionLoss.arraySync()));
-      d3.select("#input-reconstruction-energy-text").text((tmp * input.size).toFixed(4));
-      return inputReconstructionLoss;
+        .attr("y2", ndnlY(residualEnergy / input.size));
+      d3.select("#input-reconstruction-energy-text").text(energy.toFixed(4));
+      return loss;
     });
     d3.select("#description-length-text").text(inputReconstructionDescriptionLength);
-    d3.select("#reference-description-length-text").text(inputReconstructionDescriptionLength);
+    displayReferenceAction();
     d3.select("#epoch-text").text(`epoch: ${epoch}`);
     d3.select("#time-per-epoch-text").text(
       `time/epoch: ${Math.round(performance.now() - startTime)}ms`,
@@ -937,8 +898,8 @@ const x = d3.scaleLinear([0, 1], [0, width]),
   ndnlY = d3.scaleLinear([0, 1], [height, 0]),
   ndnlLine = d3
     .line()
-    .x((_d, i) => ndnlX(i))
-    .y((d) => ndnlY(d)),
+    .x((point) => ndnlX(point.extent))
+    .y((point) => ndnlY(point.residualEnergy / input.size)),
   activationFunctionSvg = d3
     .select("#activation-function-div")
     .append("svg")
@@ -1415,7 +1376,7 @@ d3.select("#advanced-input-checkbox").on("change", (event) => {
   d3.select("#activation-regulated-label").style("visibility", visibility);
   d3.select("#reference-control-div").style("visibility", visibility);
   d3.select("#ndnl-path").style("visibility", visibility);
-  d3.selectAll("#ndnl-reference-circle").style("visibility", visibility);
+  d3.selectAll(".ndnl-reference-circle").style("visibility", visibility);
 });
 d3.select("#advanced-input-checkbox").on("mouseover", () => {
   d3.select("#help-div").property("innerHTML", "Toggles visibility of simple/advanced view.");
@@ -1530,7 +1491,10 @@ d3.select("#conv-encoder-use-input-checkbox").on("mouseover", () => {
   d3.select("#help-div").property("innerHTML", "Controls whether the convolution encoder is used.");
 });
 d3.select("#description-length-text").on("mouseover", () => {
-  d3.select("#help-div").property("innerHTML", "Description length of the SAN representation.");
+  d3.select("#help-div").property(
+    "innerHTML",
+    "Kernel coefficients plus the smaller of two entries per nonzero activation and one entry per map position, counted separately for each active neuron.",
+  );
 });
 d3.select("#loss-description-length-text").on("mouseover", () => {
   d3.select("#help-div").property(
@@ -1557,6 +1521,7 @@ d3.select("#example-select").on("change", (event) => {
     }
   }
   epoch = 0;
+  inputReconstructionDescriptionLength = 0;
   sampleFirstCurrent = 0;
   d3.select("#description-length-text").text("null");
   d3.select("#epoch-text").text(`epoch: ${epoch}`);
@@ -1671,7 +1636,10 @@ d3.select("#example-select").on("mouseover", () => {
   d3.select("#help-div").property("innerHTML", "Choose a predefined example.");
 });
 d3.select("#action-text").on("mouseover", () => {
-  d3.select("#help-div").property("innerHTML", "Action of the SAN representation.");
+  d3.select("#help-div").property(
+    "innerHTML",
+    "Reconstruction energy × representation entries + residual energy × sample count. Each entry counts as one unit of model time.",
+  );
 });
 d3.select("#help-div").property(
   "innerHTML",
@@ -2036,7 +2004,10 @@ d3.select("#input-reconstruction-loss-text").on("mouseover", () => {
   d3.select("#help-div").property("innerHTML", "Reconstruction loss of the SAN representation.");
 });
 d3.select("#reference-action-text").on("mouseover", () => {
-  d3.select("#help-div").property("innerHTML", "Action of the reference function.");
+  d3.select("#help-div").property(
+    "innerHTML",
+    "Reference reconstruction energy × retained samples + residual energy × input samples. The top-k reference counts retained values assuming their positions are known.",
+  );
 });
 d3.select("#reference-function-select")
   .selectAll("option")
