@@ -26,8 +26,6 @@ inputs.afairesi.lib.mkPythonPackage {
   ];
   propagatedBuildInputs = [
     inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.wfdb
-    python.pkgs.pandas
-    python.pkgs.torch
     python.pkgs.torchvision
   ];
   src = ./.;

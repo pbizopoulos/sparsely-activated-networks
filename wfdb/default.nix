@@ -6,21 +6,19 @@ let
     propagatedBuildInputs = [
       python.pkgs.boto3
       python.pkgs.fsspec
-      python.pkgs.numpy
       python.pkgs.openpyxl
       python.pkgs.pandas
       python.pkgs.requests
       python.pkgs.tqdm
-      python.pkgs.urllib3
     ];
     pythonImportsCheck = [ pname ];
     src = pkgs.fetchPypi {
       inherit pname version format;
       dist = "py3";
-      hash = "sha256-WT3COUrVxzu7ByYC1LdD9OH20guR1S1E914LJs1X5j4=";
+      hash = "sha256-IGKwuDhKwa7U5c3st5JxzRlXBj8VM4FAPasqxkFXylw=";
       python = "py3";
     };
-    version = "0.7.3";
+    version = "0.11.0";
   };
   python = pkgs.python3;
 in
@@ -38,11 +36,7 @@ python.pkgs.buildPythonPackage rec {
   propagatedBuildInputs = [
     physionet
     python.pkgs.aiohttp
-    python.pkgs.fsspec
     python.pkgs.matplotlib
-    python.pkgs.numpy
-    python.pkgs.pandas
-    python.pkgs.requests
     python.pkgs.scipy
     python.pkgs.soundfile
   ];
@@ -50,8 +44,8 @@ python.pkgs.buildPythonPackage rec {
   src = pkgs.fetchPypi {
     inherit pname version format;
     dist = "py3";
-    hash = "sha256-U99omPlvf3FsPjwNuBgMMCNDRgrBkoUCxRftGJe5IFQ=";
+    hash = "sha256-salRq3J8+o575boqkNcFJFh+rfhucryzQsNs0m2FkSo=";
     python = "py3";
   };
-  version = "5.2.0";
+  version = "5.12.0";
 }
