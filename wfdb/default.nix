@@ -1,6 +1,6 @@
-{ pkgs }:
+{ pkgs, pname }:
 let
-  physionet = python.pkgs.buildPythonPackage rec {
+  physionet = python.pkgs.buildPythonPackage (finalAttrs: {
     format = "wheel";
     pname = "physionet";
     propagatedBuildInputs = [
@@ -11,18 +11,20 @@ let
       python.pkgs.requests
       python.pkgs.tqdm
     ];
-    pythonImportsCheck = [ pname ];
+    pythonImportsCheck = [ finalAttrs.pname ];
     src = pkgs.fetchPypi {
-      inherit pname version format;
+      inherit (finalAttrs) pname version;
       dist = "py3";
+      format = "wheel";
       hash = "sha256-IGKwuDhKwa7U5c3st5JxzRlXBj8VM4FAPasqxkFXylw=";
       python = "py3";
     };
     version = "0.11.0";
-  };
+  });
   python = pkgs.python3;
 in
-python.pkgs.buildPythonPackage rec {
+python.pkgs.buildPythonPackage (finalAttrs: {
+  inherit pname;
   doInstallCheck = true;
   format = "wheel";
   installCheckPhase = ''
@@ -32,7 +34,6 @@ python.pkgs.buildPythonPackage rec {
   '';
   meta.description = "Read and write physiological waveform and annotation data in Python";
   nativeInstallCheckInputs = [ python.pkgs.pytest ];
-  pname = "wfdb";
   propagatedBuildInputs = [
     physionet
     python.pkgs.aiohttp
@@ -40,12 +41,13 @@ python.pkgs.buildPythonPackage rec {
     python.pkgs.scipy
     python.pkgs.soundfile
   ];
-  pythonImportsCheck = [ pname ];
+  pythonImportsCheck = [ finalAttrs.pname ];
   src = pkgs.fetchPypi {
-    inherit pname version format;
+    inherit (finalAttrs) pname version;
     dist = "py3";
-    hash = "sha256-salRq3J8+o575boqkNcFJFh+rfhucryzQsNs0m2FkSo=";
+    format = "wheel";
+    hash = "sha256-EuPJGkid6NJ4Ruj8c8ej2UnlqEYmx41wI6WAyc/DmmU=";
     python = "py3";
   };
-  version = "5.12.0";
-}
+  version = "5.14.0";
+})

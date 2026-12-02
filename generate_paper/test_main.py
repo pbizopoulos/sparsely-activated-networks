@@ -31,6 +31,9 @@ def test_generated_manuscript_pdf_matches_the_expected_sha256(
     generate_paper.main(smoke=True)
     repository = "sparsely-activated-networks"
     pdf = tmp_path / "github.com/pbizopoulos" / repository / "generate_paper/tmp/ms.pdf"
+    if list(output.iterdir()) != [pdf]:
+        msg = f"Expected only the published manuscript in {output}"
+        raise AssertionError(msg)
     actual = hashlib.sha256(pdf.read_bytes()).hexdigest()
     if actual != _EXPECTED_MS_PDF_SHA256:
         message = f"ms.pdf SHA-256: expected {_EXPECTED_MS_PDF_SHA256}, got {actual}"
