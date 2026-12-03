@@ -46,8 +46,8 @@ python.pkgs.buildPythonPackage (finalAttrs: {
     inherit (finalAttrs) pname version;
     dist = "py3";
     format = "wheel";
-    hash = "sha256-EuPJGkid6NJ4Ruj8c8ej2UnlqEYmx41wI6WAyc/DmmU=";
+    hash = "sha256-8ZBVgdR2gict/bzyzMmITvdUHy83Enan8G0cxmuqbzA=";
     python = "py3";
   };
-  version = "5.14.0";
+  version = "5.16.0";
 })
