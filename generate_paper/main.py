@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -31,8 +32,12 @@ import wfdb
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-RUNTIME_DIR = Path.home() / (
-    "github.com/pbizopoulos/sparsely-activated-networks/generate_paper/tmp"
+RUNTIME_DIR = Path(
+    os.environ.get(
+        "FLAKE_ARTIFACT_DIR",
+        Path.home()
+        / ("github.com/pbizopoulos/sparsely-activated-networks/generate_paper/tmp"),
+    )
 )
 _RESOURCE_PATH = Path(__file__).resolve().parent
 
