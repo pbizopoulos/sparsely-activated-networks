@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def test_custom_annotation_labels_preserve_their_symbols_and_sample_positions(
+def test_custom_annotation_labels_must_preserve_their_symbols_and_sample_positions(
     tmp_path: Path,
 ) -> None:
     """Write and read a custom beat label through the public annotation interface."""
