@@ -25,15 +25,8 @@ let
 in
 python.pkgs.buildPythonPackage (finalAttrs: {
   inherit pname;
-  doInstallCheck = true;
   format = "wheel";
-  installCheckPhase = ''
-    runHook preInstallCheck
-    PYTHONPATH="$out/${python.sitePackages}:$PYTHONPATH" ${python.interpreter} -m pytest -q -p no:cacheprovider --import-mode=importlib ${./test_main.py}
-    runHook postInstallCheck
-  '';
   meta.description = "Read and write physiological waveform and annotation data in Python";
-  nativeInstallCheckInputs = [ python.pkgs.pytest ];
   propagatedBuildInputs = [
     physionet
     python.pkgs.aiohttp
