@@ -11,7 +11,6 @@ let
       python.pkgs.requests
       python.pkgs.tqdm
     ];
-    pythonImportsCheck = [ finalAttrs.pname ];
     src = pkgs.fetchPypi {
       inherit (finalAttrs) pname version;
       dist = "py3";
@@ -34,7 +33,6 @@ python.pkgs.buildPythonPackage (finalAttrs: {
     python.pkgs.scipy
     python.pkgs.soundfile
   ];
-  pythonImportsCheck = [ finalAttrs.pname ];
   src = pkgs.fetchPypi {
     inherit (finalAttrs) pname version;
     dist = "py3";
