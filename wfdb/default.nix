@@ -25,7 +25,10 @@ in
 python.pkgs.buildPythonPackage (finalAttrs: {
   inherit pname;
   format = "wheel";
-  meta.description = "Read and write physiological waveform and annotation data in Python";
+  meta = {
+    description = "Read and write physiological waveform and annotation data in Python";
+    homepage = "https://wfdb.readthedocs.io/en/latest/";
+  };
   propagatedBuildInputs = [
     physionet
     python.pkgs.aiohttp
