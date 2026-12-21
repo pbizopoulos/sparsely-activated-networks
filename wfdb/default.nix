@@ -28,6 +28,7 @@ python.pkgs.buildPythonPackage (finalAttrs: {
   meta = {
     description = "Read and write physiological waveform and annotation data in Python";
     homepage = "https://wfdb.readthedocs.io/en/latest/";
+    mainProgram = pname;
   };
   propagatedBuildInputs = [
     physionet
