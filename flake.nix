@@ -5,12 +5,12 @@
     inputs.flake-conventions.lib.mkFlake {
       inherit inputs;
       artifacts = {
-        packages.generate_paper = [ "ms.pdf" ];
-        repository = "github.com/pbizopoulos/sparsely-activated-networks";
-        roles = {
-          san_demo = "server";
-          wfdb = "cli";
+        packages = {
+          generate_paper.files = [ "ms.pdf" ];
+          san_demo.role = "server";
+          wfdb.role = "cli";
         };
+        repository = "github.com/pbizopoulos/sparsely-activated-networks";
       };
       nixpkgs.config = {
         allowUnfree = true;

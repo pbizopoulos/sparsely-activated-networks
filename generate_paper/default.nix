@@ -5,12 +5,6 @@ in
 inputs.flake-conventions.lib.mkPythonPackage {
   inherit pkgs;
   executable = true;
-  makeWrapperArgs = [
-    "--prefix"
-    "PATH"
-    ":"
-    (pkgs.lib.makeBinPath [ pkgs.texliveFull ])
-  ];
   meta = {
     description = "Sparsely activated networks";
     homepage = "https://arxiv.org/abs/1907.06592";
@@ -20,11 +14,11 @@ inputs.flake-conventions.lib.mkPythonPackage {
     '';
   };
   nativeCheckInputs = [
-    pkgs.texliveFull
     python.pkgs.pandas-stubs
     python.pkgs.scipy-stubs
   ];
   propagatedBuildInputs = [
+    inputs.flake-conventions.packages.${pkgs.stdenv.hostPlatform.system}.manuscript
     inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.wfdb
     python.pkgs.torchvision
   ];

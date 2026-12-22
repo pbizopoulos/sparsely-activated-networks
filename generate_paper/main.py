@@ -5,8 +5,6 @@
 from __future__ import annotations
 
 import os
-import shutil
-import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast, override
@@ -15,6 +13,7 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 import torch
+from manuscript import compile_pdf
 from matplotlib import pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch, Wedge
@@ -507,17 +506,6 @@ def _calculate_inverse_compression_ratio(
     )
     return (activation_multiplier * num_activations + num_parameters) / (
         int(data.shape[-1] * data.shape[-2])
-    )
-
-
-def _compile_manuscript(work_dir: Path) -> None:
-    """Copy and compile the manuscript after generating its artifacts."""
-    for filename in ("ms.tex", "ms.bib"):
-        shutil.copy2(_RESOURCE_PATH / filename, work_dir / filename)
-    subprocess.run(
-        ["latexmk", "-pdf", "ms.tex"],  # noqa: S607
-        cwd=work_dir,
-        check=True,
     )
 
 
@@ -1919,7 +1907,7 @@ def _generate_manuscript(work_dir: Path, dataset_dir: Path, *, smoke: bool) -> N
         index=False,
         float_format="%.2f",
     )
-    _compile_manuscript(work_dir)
+    compile_pdf(_RESOURCE_PATH, work_dir)
 
 
 def main(*, smoke: bool = False) -> None:
