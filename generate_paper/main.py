@@ -1912,12 +1912,10 @@ def _generate_manuscript(work_dir: Path, dataset_dir: Path, *, smoke: bool) -> N
 
 def main(*, smoke: bool = False) -> None:
     """Publish the compiled paper to the package's artifact directory."""
-    work_root = RUNTIME_DIR.parent / ".work"
-    work_root.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=work_root) as directory:
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=RUNTIME_DIR) as directory:
         work_dir = Path(directory)
-        _generate_manuscript(work_dir, work_root / "datasets", smoke=smoke)
-        RUNTIME_DIR.mkdir(exist_ok=True)
+        _generate_manuscript(work_dir, RUNTIME_DIR / "datasets", smoke=smoke)
         (work_dir / "ms.pdf").replace(RUNTIME_DIR / "ms.pdf")
 
 
