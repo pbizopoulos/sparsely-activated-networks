@@ -5,9 +5,12 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
+from copy import deepcopy
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, NamedTuple, cast, override
 
 import numpy as np
 import numpy.typing as npt
@@ -181,18 +184,9 @@ class Extrema2D(nn.Module):
         return _extrema_2d(input_, self.minimum_extrema_distance)
 
 
-def _extrema_pool_indices_1d(input_: torch.Tensor, kernel_size: int) -> torch.Tensor:
-    extrema_primary = torch.zeros_like(input_)
-    _, extrema_indices = functional.max_pool1d(
-        abs(input_),
-        kernel_size,
-        return_indices=True,
-    )
-    return extrema_primary.scatter(
-        -1,
-        extrema_indices,
-        input_.gather(-1, extrema_indices),
-    )
+def _retain_values(values: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """Keep the original signs at positions chosen by magnitude."""
+    return torch.zeros_like(values).scatter(-1, indices, values.gather(-1, indices))
 
 
 class ExtremaPoolIndices1D(nn.Module):
@@ -206,22 +200,10 @@ class ExtremaPoolIndices1D(nn.Module):
     @override
     def forward(self, input_: torch.Tensor) -> torch.Tensor:
         """Keep the signed value with the largest magnitude in each window."""
-        return _extrema_pool_indices_1d(input_, self.pool_size)
-
-
-def _extrema_pool_indices_2d(input_: torch.Tensor, kernel_size: int) -> torch.Tensor:
-    x_flattened = input_.view(input_.shape[0], -1)
-    extrema_primary = torch.zeros_like(x_flattened)
-    _, extrema_indices = functional.max_pool2d(
-        abs(input_),
-        kernel_size,
-        return_indices=True,
-    )
-    return extrema_primary.scatter(
-        -1,
-        extrema_indices[..., 0, 0],
-        x_flattened.gather(-1, extrema_indices[..., 0, 0]),
-    ).view(input_.shape)
+        _, indices = functional.max_pool1d(
+            abs(input_), self.pool_size, return_indices=True
+        )
+        return _retain_values(input_, indices)
 
 
 class ExtremaPoolIndices2D(nn.Module):
@@ -235,7 +217,10 @@ class ExtremaPoolIndices2D(nn.Module):
     @override
     def forward(self, input_: torch.Tensor) -> torch.Tensor:
         """Retain signed activations at the selected pooling indices."""
-        return _extrema_pool_indices_2d(input_, self.pool_size)
+        _, indices = functional.max_pool2d(
+            abs(input_), self.pool_size, return_indices=True
+        )
+        return _retain_values(input_.flatten(-2), indices.flatten(-2)).view_as(input_)
 
 
 class SAN1d(nn.Module):
@@ -328,16 +313,6 @@ class SAN2d(nn.Module):
         return reconstructions_sum
 
 
-def _topk_absolutes_1d(input_: torch.Tensor, topk: int) -> torch.Tensor:
-    extrema_primary = torch.zeros_like(input_)
-    _, extrema_indices = torch.topk(abs(input_), topk)
-    return extrema_primary.scatter(
-        -1,
-        extrema_indices,
-        input_.gather(-1, extrema_indices),
-    )
-
-
 class TopKAbsolutes1D(nn.Module):
     """Select the largest signal activations by magnitude."""
 
@@ -349,18 +324,7 @@ class TopKAbsolutes1D(nn.Module):
     @override
     def forward(self, input_: torch.Tensor) -> torch.Tensor:
         """Keep the signed values of the strongest activations."""
-        return _topk_absolutes_1d(input_, self.topk)
-
-
-def _topk_absolutes_2d(input_: torch.Tensor, topk: int) -> torch.Tensor:
-    x_flattened = input_.view(input_.shape[0], -1)
-    extrema_primary = torch.zeros_like(x_flattened)
-    _, extrema_indices = torch.topk(abs(x_flattened), topk)
-    return extrema_primary.scatter(
-        -1,
-        extrema_indices,
-        x_flattened.gather(-1, extrema_indices),
-    ).view(input_.shape)
+        return _retain_values(input_, torch.topk(abs(input_), self.topk).indices)
 
 
 class TopKAbsolutes2D(nn.Module):
@@ -374,7 +338,10 @@ class TopKAbsolutes2D(nn.Module):
     @override
     def forward(self, input_: torch.Tensor) -> torch.Tensor:
         """Keep the strongest signed activations across spatial locations."""
-        return _topk_absolutes_2d(input_, self.topk)
+        values = input_.flatten(1)
+        return _retain_values(
+            values, torch.topk(abs(values), self.topk).indices
+        ).view_as(input_)
 
 
 class _CNN(nn.Module):
@@ -486,27 +453,44 @@ class _UCIEpilepsy(Dataset[tuple[torch.Tensor, int | torch.Tensor]]):
         return self.classes.shape[0]
 
 
-def _make_sparse_activations(
-    activation: type[nn.Module], densities: Sequence[int | Sequence[int]]
-) -> list[nn.Module]:
-    if activation in (nn.Identity, nn.ReLU):
-        return [activation() for _ in densities]
-    return [activation(density) for density in densities]
+_SIGNAL_ACTIVATIONS = (
+    nn.Identity,
+    nn.ReLU,
+    TopKAbsolutes1D,
+    ExtremaPoolIndices1D,
+    Extrema1D,
+)
+_IMAGE_ACTIVATIONS = (
+    nn.Identity,
+    nn.ReLU,
+    TopKAbsolutes2D,
+    ExtremaPoolIndices2D,
+    Extrema2D,
+)
+_ACTIVATION_NAMES = (
+    "Identity",
+    "ReLU",
+    "top-k absolutes",
+    "Extrema-Pool indices",
+    "Extrema",
+)
 
 
-def _calculate_inverse_compression_ratio(
-    num_activations: npt.NDArray[np.float64],
-    data: torch.Tensor,
-    model: SAN1d | SAN2d,
-) -> npt.NDArray[np.float64]:
-    weights_kernels = model.weights_kernels
-    activation_multiplier = 1 + len(weights_kernels[0].shape)
-    num_parameters = sum(
-        int(weights_kernel.shape[0]) for weights_kernel in weights_kernels
-    )
-    return (activation_multiplier * num_activations + num_parameters) / (
-        int(data.shape[-1] * data.shape[-2])
-    )
+def _activation(
+    kind: type[nn.Module], size: int, width: int, *, border: int
+) -> nn.Module:
+    """Set each activation's density for a signal or a square image."""
+    if kind is TopKAbsolutes1D:
+        return kind(width // size)
+    if kind is TopKAbsolutes2D:
+        return kind((width // size) ** 2)
+    if kind is Extrema1D:
+        return kind(max(1, size - border))
+    if kind is Extrema2D:
+        return kind([max(1, size - border)] * 2)
+    if kind in (nn.Identity, nn.ReLU):
+        return kind()
+    return kind(size)
 
 
 def _save_kernel_response_1d(
@@ -755,143 +739,253 @@ def _save_images_2d(
         plt.close()
 
 
-def _train_model_supervised(
-    dataloader_train: DataLoader[tuple[torch.Tensor, int | torch.Tensor]],
-    model_supervised: nn.Module,
-    model_unsupervised: nn.Module,
-    optimizer: optim.Adam,
-    device: torch.device,
-) -> None:
-    model_supervised.train()
-    for batch_data, batch_targets in dataloader_train:
-        data = cast("torch.Tensor", batch_data.to(device))
-        targets = batch_targets.to(device)
-        data_reconstructed = model_unsupervised(data)
-        outputs = model_supervised(data_reconstructed)
-        classification_loss = functional.cross_entropy(outputs, targets)
-        optimizer.zero_grad()
-        torch.autograd.backward(classification_loss)
-        optimizer.step()
+type _Batches = Iterable[tuple[torch.Tensor, torch.Tensor]]
 
 
-def _train_model_unsupervised(
-    dataloader_train: DataLoader[tuple[torch.Tensor, int | torch.Tensor]],
-    model: nn.Module,
-    optimizer: optim.Adam,
-    device: torch.device,
-) -> None:
-    model.train()
-    for batch_data, _ in dataloader_train:
-        data = cast("torch.Tensor", batch_data.to(device))
-        data_reconstructed = model(data)
-        reconstruction_loss = functional.l1_loss(data, data_reconstructed)
-        optimizer.zero_grad()
-        torch.autograd.backward(reconstruction_loss)
-        optimizer.step()
-
-
-def _validate_or_test_model_supervised(
-    dataloader: DataLoader[tuple[torch.Tensor, int | torch.Tensor]],
-    model_supervised: nn.Module,
-    model_unsupervised: SAN1d | SAN2d,
-    device: torch.device,
-) -> tuple[np.float64, npt.NDArray[np.float64], npt.NDArray[np.float64], float]:
-    num_predictions_correct = 0
-    num_activations = np.zeros(len(dataloader))
-    reconstruction_loss = np.zeros(len(dataloader))
-    data: torch.Tensor | None = None
-    model_supervised.eval()
-    with torch.no_grad():
-        for index, (batch_data, batch_targets) in enumerate(dataloader):
-            data = cast("torch.Tensor", batch_data.to(device))
-            targets = batch_targets.to(device)
-            kernel_activations: list[torch.Tensor] = []
-            data_reconstructed = model_unsupervised(
-                data, activations=kernel_activations
-            )
-            activations_stack = torch.stack(kernel_activations, 1)
-            reconstruction_loss[index] = functional.l1_loss(
-                data,
-                data_reconstructed,
-            ) / functional.l1_loss(data, torch.zeros_like(data))
-            num_activations[index] = torch.nonzero(
-                activations_stack,
-                as_tuple=False,
-            ).shape[0]
-            outputs = model_supervised(data_reconstructed)
-            prediction = outputs.argmax(dim=1)
-            num_predictions_correct += int((prediction == targets).sum().item())
-    if data is None:
-        msg = "Validation loader supplied no batches"
-        raise ValueError(msg)
-    inverse_compression_ratio = _calculate_inverse_compression_ratio(
-        num_activations,
-        data,
-        model_unsupervised,
-    )
-    flithos = np.mean(
-        [
-            np.sqrt(icr**2 + rl**2)
-            for icr, rl in zip(
-                inverse_compression_ratio,
-                reconstruction_loss,
-                strict=True,
-            )
-        ],
-    )
-    return (
-        flithos,
-        inverse_compression_ratio,
-        reconstruction_loss,
-        100 * num_predictions_correct / len(dataloader),
-    )
-
-
-def _validate_or_test_model_unsupervised(
-    dataloader: DataLoader[tuple[torch.Tensor, int | torch.Tensor]],
-    model: SAN1d | SAN2d,
-    device: torch.device,
-) -> tuple[np.float64, npt.NDArray[np.float64], npt.NDArray[np.float64]]:
-    num_activations = np.zeros(len(dataloader))
-    reconstruction_loss = np.zeros(len(dataloader))
+@torch.no_grad()
+def classifier_accuracy(
+    model: nn.Module, loader: _Batches, device: torch.device
+) -> float:
+    """Count examples only from the requested split, including its final batch."""
     model.eval()
-    data: torch.Tensor | None = None
-    with torch.no_grad():
-        for index, (batch_data, _) in enumerate(dataloader):
-            data = cast("torch.Tensor", batch_data.to(device))
-            kernel_activations: list[torch.Tensor] = []
-            data_reconstructed = model(data, activations=kernel_activations)
-            activations_stack = torch.stack(kernel_activations, 1)
-            reconstruction_loss[index] = functional.l1_loss(
-                data,
-                data_reconstructed,
-            ) / functional.l1_loss(data, torch.zeros_like(data))
-            num_activations[index] = torch.nonzero(
-                activations_stack,
-                as_tuple=False,
-            ).shape[0]
-    if data is None:
+    correct = total = 0
+    for data, labels in loader:
+        predictions = model(data.to(device)).argmax(dim=1)
+        correct += int((predictions == labels.to(device)).sum().item())
+        total += len(predictions)
+    return _accuracy(correct, total)
+
+
+def fit_classifier(
+    model: nn.Module,
+    train: _Batches,
+    validation: _Batches,
+    device: torch.device,
+    epochs: int,
+) -> None:
+    """Restore the weights from the epoch with highest validation accuracy."""
+    optimizer = optim.Adam(model.parameters(), lr=0.01)
+    best_accuracy = -1.0
+    best_state = None
+    for _ in range(epochs):
+        model.train()
+        for data, labels in train:
+            loss = functional.cross_entropy(model(data.to(device)), labels.to(device))
+            optimizer.zero_grad()
+            torch.autograd.backward(loss)
+            optimizer.step()
+        accuracy = classifier_accuracy(model, validation, device)
+        if accuracy > best_accuracy:
+            best_accuracy = accuracy
+            best_state = deepcopy(model.state_dict())
+    if best_state is None:
+        msg = "No classifier checkpoint was selected"
+        raise ValueError(msg)
+    model.load_state_dict(best_state)
+
+
+class _Scores(NamedTuple):
+    """Mean reconstruction metrics and optional classifier accuracy."""
+
+    flithos: float
+    inverse_ratio: float
+    loss: float
+    accuracy: float | None
+
+
+@torch.no_grad()
+def evaluate_san(
+    model: SAN1d | SAN2d,
+    loader: _Batches,
+    device: torch.device,
+    classifier: nn.Module | None = None,
+) -> _Scores:
+    """Compute each example's compression and relative loss before averaging."""
+    model.eval()
+    if classifier is not None:
+        classifier.eval()
+    weights = sum(int(kernel.shape[0]) for kernel in model.weights_kernels)
+    activation_cost = 1 + model.weights_kernels[0].ndim
+    ratios = []
+    losses = []
+    correct = 0
+    for batch, targets in loader:
+        data = batch.to(device)
+        activations: list[torch.Tensor] = []
+        reconstructed = model(data, activations=activations)
+        counts = torch.stack(activations, 1).flatten(1).count_nonzero(dim=1)
+        ratios.extend(
+            (weights + activation_cost * count) / data[0].numel()
+            for count in counts.tolist()
+        )
+        error = (data - reconstructed).abs().flatten(1).mean(1)
+        scale = data.abs().flatten(1).mean(1)
+        losses.extend((error / scale).tolist())
+        if classifier is not None:
+            predictions = classifier(reconstructed).argmax(dim=1)
+            correct += int((predictions == targets.to(device)).sum().item())
+    if not ratios:
         msg = "Evaluation loader supplied no batches"
         raise ValueError(msg)
-    inverse_compression_ratio = _calculate_inverse_compression_ratio(
-        num_activations,
-        data,
-        model,
+    return _Scores(
+        float(np.hypot(ratios, losses).mean()),
+        float(np.mean(ratios)),
+        float(np.mean(losses)),
+        _accuracy(correct, len(ratios)) if classifier is not None else None,
     )
-    flithos = np.mean(
-        [
-            np.sqrt(icr**2 + rl**2)
-            for icr, rl in zip(
-                inverse_compression_ratio,
-                reconstruction_loss,
-                strict=True,
+
+
+def fit_san(
+    model: SAN1d | SAN2d,
+    train: _Batches,
+    validation: _Batches,
+    device: torch.device,
+    epochs: int,
+) -> list[float]:
+    """Restore the lowest validation score's weights and return the training curve."""
+    optimizer = optim.Adam(model.parameters(), lr=0.01)
+    scores = []
+    best_score = float("inf")
+    best_state = None
+    for _ in range(epochs):
+        model.train()
+        for batch, _ in train:
+            data = batch.to(device)
+            loss = functional.l1_loss(data, model(data))
+            optimizer.zero_grad()
+            torch.autograd.backward(loss)
+            optimizer.step()
+        score = evaluate_san(model, validation, device).flithos
+        scores.append(score)
+        if score < best_score:
+            best_score = score
+            best_state = deepcopy(model.state_dict())
+    if best_state is None:
+        msg = "No finite validation score selected a SAN checkpoint"
+        raise ValueError(msg)
+    model.load_state_dict(best_state)
+    return scores
+
+
+type _Loader = DataLoader[tuple[torch.Tensor, int | torch.Tensor]]
+
+
+def _classification_loaders(
+    name: str, dataset_dir: Path, *, smoke: bool
+) -> tuple[_Loader, _Loader, _Loader]:
+    """Use the same train, validation and test splits for both classifiers."""
+    if name == "UCI-epilepsy":
+        training = _UCIEpilepsy("train")
+        validation = _UCIEpilepsy("validation")
+        testing = _UCIEpilepsy("test")
+        train_range = range(10 if smoke else len(training))
+        validation_range = range(10 if smoke else len(validation))
+        test_range = range(10 if smoke else len(testing))
+    else:
+        if smoke:
+            training = FakeData(
+                60000, image_size=(1, 28, 28), num_classes=10, transform=ToTensor()
             )
-        ],
+            testing = FakeData(
+                10000, image_size=(1, 28, 28), num_classes=10, transform=ToTensor()
+            )
+        else:
+            dataset = MNIST if name == "MNIST" else FashionMNIST
+            training = dataset(
+                dataset_dir, download=True, train=True, transform=ToTensor()
+            )
+            testing = dataset(dataset_dir, train=False, transform=ToTensor())
+        validation = training
+        train_range = range(10 if smoke else 50000)
+        validation_range = range(10, 20) if smoke else range(50000, 60000)
+        test_range = range(10 if smoke else 10000)
+
+    train: _Loader = DataLoader(
+        training, batch_size=64, sampler=SubsetRandomSampler(train_range)
     )
-    return (flithos, inverse_compression_ratio, reconstruction_loss)
+    validate: _Loader = DataLoader(
+        validation, batch_size=64, sampler=SubsetRandomSampler(validation_range)
+    )
+    test: _Loader = DataLoader(testing, sampler=SubsetRandomSampler(test_range))
+    return train, validate, test
 
 
-def _generate_manuscript(work_dir: Path, dataset_dir: Path, *, smoke: bool) -> None:  # noqa: C901,PLR0912,PLR0915
+def _supervised_experiment(
+    name: str, work_dir: Path, dataset_dir: Path, device: torch.device, *, smoke: bool
+) -> float:
+    """Compare classifiers on raw inputs and on frozen SAN reconstructions."""
+    train, validate, test = _classification_loaders(name, dataset_dir, smoke=smoke)
+    sample = test.dataset[0][0][0]
+    epochs = 1 if smoke else 5
+    if name == "UCI-epilepsy":
+        classifier = partial(_CNN, 3)
+        network = SAN1d
+        activations = _SIGNAL_ACTIVATIONS
+        sizes = range(8, 16)
+        figure_size = 10
+    else:
+        classifier = partial(_FNN, 10, sample.shape)
+        network = SAN2d
+        activations = _IMAGE_ACTIVATIONS
+        sizes = range(1, 7)
+        figure_size = 4
+
+    baseline = classifier().to(device)
+    fit_classifier(baseline, train, validate, device, epochs)
+    accuracy = classifier_accuracy(baseline, test, device)
+    rows = []
+    for size in sizes:
+        row = []
+        for kind, label in zip(activations, _ACTIVATION_NAMES, strict=True):
+            layers = [
+                _activation(kind, size, sample.shape[-1], border=2) for _ in range(2)
+            ]
+            san = network([size, size], layers).to(device)
+            fit_san(san, train, validate, device, epochs)
+            san.requires_grad_(requires_grad=False)
+            head = classifier().to(device)
+            fit_classifier(nn.Sequential(san, head), train, validate, device, epochs)
+            scores = evaluate_san(san, test, device, head)
+            if scores.accuracy is None:
+                msg = "Missing classifier accuracy"
+                raise ValueError(msg)
+            row.extend(
+                [
+                    scores.inverse_ratio,
+                    scores.loss,
+                    scores.flithos,
+                    scores.accuracy - accuracy,
+                ]
+            )
+            if size == figure_size:
+                slug = label.lower().replace(" ", "-")
+                if isinstance(san, SAN1d):
+                    _save_images_1d(sample, work_dir / name, san, slug, size)
+                else:
+                    _save_images_2d(sample, work_dir / name, san, slug)
+        rows.append(row)
+
+    headers = [
+        "$CR^{-1}$",
+        "$\\tilde{\\mathcal{L}}$",
+        "$\\bar\\varphi$",
+        "A\\textsubscript{$\\pm$\\%}",
+    ]
+    columns = pd.MultiIndex.from_product([_ACTIVATION_NAMES, headers])
+    table = pd.DataFrame(rows, columns=columns, index=sizes)
+    table.index.names = ["$m$"]
+    table.style.format(
+        precision=2,
+        formatter=dict.fromkeys(columns[3::4], "{:.1f}"),
+    ).to_latex(
+        work_dir / f"table-{name.lower()}-supervised.tex",
+        hrules=True,
+        multicol_align="c",
+    )
+    return accuracy
+
+
+def _generate_manuscript(work_dir: Path, dataset_dir: Path, *, smoke: bool) -> None:  # noqa: C901, PLR0915
     """Train SANs and compile the manuscript in this run's working directory."""
     plt.rcParams["font.size"] = 20
     plt.rcParams["image.interpolation"] = "none"
@@ -899,40 +993,14 @@ def _generate_manuscript(work_dir: Path, dataset_dir: Path, *, smoke: bool) -> N
     if smoke:
         torch.set_num_threads(1)
         num_epochs_physionet = 1
-        num_epochs = 1
         kernel_size_physionet_range = range(1, 10)
-        uci_epilepsy_train_range = range(10)
-        uci_epilepsy_validation_range = range(10)
-        uci_epilepsy_test_range = range(10)
-        mnist_fashionmnist_train_ranges = [range(10), range(10)]
-        mnist_fashionmnist_validation_ranges = [range(10, 20), range(10, 20)]
-        mnist_fashionmnist_test_ranges = [range(10), range(10)]
     else:
         num_epochs_physionet = 30
-        num_epochs = 5
         kernel_size_physionet_range = range(1, 250)
-        uci_epilepsy_train_range = range(8740)
-        uci_epilepsy_validation_range = range(1380)
-        uci_epilepsy_test_range = range(1380)
-        mnist_fashionmnist_train_ranges = [range(50000), range(50000)]
-        mnist_fashionmnist_validation_ranges = [
-            range(50000, 60000),
-            range(50000, 60000),
-        ]
-        mnist_fashionmnist_test_ranges = [range(10000), range(10000)]
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
     torch.manual_seed(0)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    sparse_activation_names = [
-        "Identity",
-        "ReLU",
-        "top-k absolutes",
-        "Extrema-Pool indices",
-        "Extrema",
-    ]
-    kernel_size_uci_epilepsy_range = range(8, 16)
-    kernel_size_mnist_fashionmnist_ranges = [range(1, 7), range(1, 7)]
     dataset_names = [
         "apnea-ecg",
         "bidmc",
@@ -951,39 +1019,15 @@ def _generate_manuscript(work_dir: Path, dataset_dir: Path, *, smoke: bool) -> N
         "wrist",
     ]
     xlim_weights = [74, 113, 10, 71, 45, 20, 9, 229, 37, 105, 15, 232, 40, 70, 173]
-    sparse_activations = [
-        nn.Identity,
-        nn.ReLU,
-        TopKAbsolutes1D,
-        ExtremaPoolIndices1D,
-        Extrema1D,
-    ]
-    kernel_sizes_list = [
-        [kernel_size_physionet] for kernel_size_physionet in kernel_size_physionet_range
-    ]
-    batch_size = 2
-    lr = 0.01
     sparse_activation_colors = plt.rcParams["axes.prop_cycle"].by_key()["color"][
-        : len(sparse_activations)
+        : len(_SIGNAL_ACTIVATIONS)
     ]
     results_physionet_rows = []
-    flithos_mean_array = np.zeros(
-        (len(sparse_activations), len(dataset_names), len(kernel_sizes_list)),
-    )
-    flithos_all_validation_array = np.zeros(
-        (
-            len(sparse_activations),
-            len(dataset_names),
-            len(kernel_sizes_list),
-            num_epochs_physionet,
-        ),
-    )
-    kernel_size_best_array = np.zeros(
-        (len(sparse_activations), len(dataset_names)),
-        dtype=int,
-    )
+    shape = (len(_SIGNAL_ACTIVATIONS), len(dataset_names))
+    flithos_mean_array = np.zeros((*shape, len(kernel_size_physionet_range)))
+    validation_curves = np.zeros((*shape, num_epochs_physionet))
     gaussian_kde_input_array: npt.NDArray[np.float64] = np.zeros(
-        (len(sparse_activations), len(dataset_names), len(kernel_sizes_list), 2),
+        (*flithos_mean_array.shape, 2)
     )
     for dataset_name_index, (dataset_name, xlim_weight) in enumerate(
         zip(dataset_names, xlim_weights, strict=True),
@@ -994,7 +1038,7 @@ def _generate_manuscript(work_dir: Path, dataset_dir: Path, *, smoke: bool) -> N
         )
         dataloader_train = DataLoader(
             dataset=physionet_dataset_train,
-            batch_size=batch_size,
+            batch_size=2,
             shuffle=True,
         )
         physionet_dataset_validation = _PhysionetDataset(
@@ -1006,129 +1050,54 @@ def _generate_manuscript(work_dir: Path, dataset_dir: Path, *, smoke: bool) -> N
         )
         dataloader_test = DataLoader(dataset=physionet_dataset_test)
         fig, ax_main = plt.subplots(constrained_layout=True, figsize=(6, 6))
-        for sparse_activation_index, (
-            sparse_activation,
+        for activation_index, (
+            activation,
             sparse_activation_color,
             sparse_activation_name,
         ) in enumerate(
             zip(
-                sparse_activations,
+                _SIGNAL_ACTIVATIONS,
                 sparse_activation_colors,
-                sparse_activation_names,
+                _ACTIVATION_NAMES,
                 strict=True,
-            ),
+            )
         ):
-            best_metrics = None
-            flithos_mean_best = float("inf")
-            for kernel_size_list_index, kernel_sizes in enumerate(kernel_sizes_list):
-                model_epoch_best = None
-                flithos_epoch_mean_best = float("inf")
-                if sparse_activation == TopKAbsolutes1D:
-                    sparsity_densities: Sequence[int | Sequence[int]] = [
-                        int(physionet_dataset_test.signal.shape[-1] / kernel_size)
-                        for kernel_size in kernel_sizes
-                    ]
-                elif sparse_activation == Extrema1D:
-                    sparsity_densities = [
-                        max(1, min(999, kernel_size - 3))
-                        for kernel_size in kernel_sizes
-                    ]
-                else:
-                    sparsity_densities = kernel_sizes
-                sparse_activation_list = _make_sparse_activations(
-                    sparse_activation, sparsity_densities
+            best_validation = float("inf")
+            best = None
+            for index, size in enumerate(kernel_size_physionet_range):
+                layer = _activation(
+                    activation, size, physionet_dataset_train.signal.shape[-1], border=3
                 )
-                san1d_model = SAN1d(kernel_sizes, sparse_activation_list).to(device)
-                optimizer = optim.Adam(san1d_model.parameters(), lr=lr)
-                for epoch in range(num_epochs_physionet):
-                    _train_model_unsupervised(
-                        dataloader_train,
-                        san1d_model,
-                        optimizer,
-                        device,
-                    )
-                    flithos_epoch, *_ = _validate_or_test_model_unsupervised(
-                        dataloader_validation,
-                        san1d_model,
-                        device,
-                    )
-                    flithos_all_validation_array[
-                        sparse_activation_index,
-                        dataset_name_index,
-                        kernel_size_list_index,
-                        epoch,
-                    ] = flithos_epoch.mean()
-                    if flithos_epoch.mean() < flithos_epoch_mean_best:
-                        model_epoch_best = san1d_model
-                        flithos_epoch_mean_best = flithos_epoch.mean()
-                if model_epoch_best is None:
-                    msg = "No finite validation score selected a PhysioNet checkpoint"
-                    raise ValueError(msg)
-                (
-                    flithos_epoch_best,
-                    inverse_compression_ratio_epoch_best,
-                    reconstruction_loss_epoch_best,
-                ) = _validate_or_test_model_unsupervised(
-                    dataloader_test,
-                    model_epoch_best,
+                model = SAN1d([size], [layer]).to(device)
+                curve = fit_san(
+                    model,
+                    dataloader_train,
+                    dataloader_validation,
                     device,
+                    num_epochs_physionet,
                 )
-                flithos_mean_array[
-                    sparse_activation_index,
-                    dataset_name_index,
-                    kernel_size_list_index,
-                ] = flithos_epoch_best.mean()
-                plt.sca(ax_main)
-                plt.plot(
-                    reconstruction_loss_epoch_best.mean(),
-                    inverse_compression_ratio_epoch_best.mean(),
+                scores = evaluate_san(model, dataloader_test, device)
+                run = (activation_index, dataset_name_index, index)
+                flithos_mean_array[run] = scores.flithos
+                gaussian_kde_input_array[run] = (scores.loss, scores.inverse_ratio)
+                ax_main.plot(
+                    scores.loss,
+                    scores.inverse_ratio,
                     "o",
                     c=sparse_activation_color,
                     markersize=3,
                 )
-                gaussian_kde_input_array[
-                    sparse_activation_index,
-                    dataset_name_index,
-                    kernel_size_list_index,
-                ] = [
-                    reconstruction_loss_epoch_best.mean(),
-                    inverse_compression_ratio_epoch_best.mean(),
-                ]
-                if (
-                    flithos_mean_array[
-                        sparse_activation_index,
-                        dataset_name_index,
-                        kernel_size_list_index,
-                    ]
-                    < flithos_mean_best
-                ):
-                    kernel_size_best_array[
-                        sparse_activation_index,
-                        dataset_name_index,
-                    ] = kernel_sizes[0]
-                    flithos_mean_best = flithos_mean_array[
-                        sparse_activation_index,
-                        dataset_name_index,
-                        kernel_size_list_index,
-                    ]
-                    best_metrics = (
-                        model_epoch_best,
-                        inverse_compression_ratio_epoch_best,
-                        reconstruction_loss_epoch_best,
-                    )
-            if best_metrics is None:
+                validation_score = min(curve)
+                if validation_score < best_validation:
+                    best_validation = validation_score
+                    best = (size, model, scores)
+                    validation_curves[activation_index, dataset_name_index] = curve
+            if best is None:
                 msg = "No kernel size produced a finite PhysioNet score"
                 raise ValueError(msg)
-            model_best, inverse_compression_ratio_best, reconstruction_loss_best = (
-                best_metrics
-            )
+            best_size, model_best, metrics = best
             results_physionet_row.extend(
-                [
-                    kernel_size_best_array[sparse_activation_index, dataset_name_index],
-                    inverse_compression_ratio_best.mean(),
-                    reconstruction_loss_best.mean(),
-                    flithos_mean_best,
-                ],
+                [best_size, metrics.inverse_ratio, metrics.loss, metrics.flithos]
             )
             _save_images_1d(
                 physionet_dataset_test[0][0][0],
@@ -1138,15 +1107,13 @@ def _generate_manuscript(work_dir: Path, dataset_dir: Path, *, smoke: bool) -> N
                 xlim_weight,
             )
             ax_main.arrow(
-                reconstruction_loss_best.mean(),
-                inverse_compression_ratio_best.mean(),
-                1.83 - reconstruction_loss_best.mean(),
-                2.25
-                - 0.5 * sparse_activation_index
-                - inverse_compression_ratio_best.mean(),
+                metrics.loss,
+                metrics.inverse_ratio,
+                1.83 - metrics.loss,
+                2.25 - 0.5 * activation_index - metrics.inverse_ratio,
             )
             fig.add_axes(
-                (0.75, 0.81 - 0.165 * sparse_activation_index, 0.1, 0.1),
+                (0.75, 0.81 - 0.165 * activation_index, 0.1, 0.1),
                 facecolor="y",
             )
             plt.plot(
@@ -1172,7 +1139,7 @@ def _generate_manuscript(work_dir: Path, dataset_dir: Path, *, smoke: bool) -> N
         plt.savefig(work_dir / f"{dataset_name}.png")
         plt.close()
     header = ["$m$", "$CR^{-1}$", "$\\tilde{\\mathcal{L}}$", "$\\bar\\varphi$"]
-    columns = pd.MultiIndex.from_product([sparse_activation_names, header])
+    columns = pd.MultiIndex.from_product([_ACTIVATION_NAMES, header])
     results_physionet_df = pd.DataFrame(
         results_physionet_rows,
         columns=columns,
@@ -1182,109 +1149,45 @@ def _generate_manuscript(work_dir: Path, dataset_dir: Path, *, smoke: bool) -> N
     styler = results_physionet_df.style
     styler.format(
         precision=2,
-        formatter={
-            columns[0]: "{:.0f}",
-            columns[4]: "{:.0f}",
-            columns[8]: "{:.0f}",
-            columns[12]: "{:.0f}",
-            columns[16]: "{:.0f}",
-        },
+        formatter=dict.fromkeys(columns[::4], "{:.0f}"),
     )
     styler.to_latex(
         work_dir / "table-flithos-variable-kernel-size.tex",
         hrules=True,
         multicol_align="c",
     )
-    fig, ax = plt.subplots(constrained_layout=True, figsize=(6, 6))
-    var = np.zeros((len(dataset_names), num_epochs_physionet))
-    p1 = []
-    p2 = []
-    for (
-        sparse_activation_color,
-        kernel_size_best,
-        flithos_all_validation_element_array,
-    ) in zip(
-        sparse_activation_colors,
-        kernel_size_best_array,
-        flithos_all_validation_array,
-        strict=True,
+    for values, xlabel, legend_position, filename in (
+        (
+            validation_curves,
+            "epochs",
+            "lower left",
+            "mean-flithos-validation-epochs.png",
+        ),
+        (
+            flithos_mean_array,
+            "$m$",
+            "lower right",
+            "mean-flithos-variable-kernel-size-list.png",
+        ),
     ):
-        t_range = range(1, flithos_all_validation_element_array.shape[-1] + 1)
-        for index_, (c_, k_) in enumerate(
-            zip(flithos_all_validation_element_array, kernel_size_best, strict=True),
-        ):
-            var[index_] = c_[k_ - 1]
-        mu = var.mean(axis=0)
-        sigma = var.std(axis=0)
-        ax.fill_between(
-            t_range,
-            mu + sigma,
-            mu - sigma,
-            facecolor=sparse_activation_color,
-            alpha=0.3,
-        )
-        p1.append(ax.plot(t_range, mu, color=sparse_activation_color)[0])
-        p2.append(ax.fill(np.nan, np.nan, sparse_activation_color, alpha=0.3)[0])
-    ax.legend(
-        [
-            (p2[0], p1[0]),
-            (p2[1], p1[1]),
-            (p2[2], p1[2]),
-            (p2[3], p1[3]),
-            (p2[4], p1[4]),
-        ],
-        sparse_activation_names,
-        fontsize=12,
-        loc="lower left",
-    )
-    plt.xlabel("epochs")
-    plt.ylabel("$\\bar\\varphi$")
-    plt.autoscale(enable=True, axis="x", tight=True)
-    plt.ylim((0, 2.5))
-    plt.grid(visible=True)
-    ax.xaxis.set_major_locator(MaxNLocator(integer=True))
-    plt.savefig(work_dir / "mean-flithos-validation-epochs.png")
-    plt.close()
-    fig, ax = plt.subplots(constrained_layout=True, figsize=(6, 6))
-    p1 = []
-    p2 = []
-    for sparse_activation_color, flithos_mean_element_array in zip(
-        sparse_activation_colors,
-        flithos_mean_array,
-        strict=True,
-    ):
-        t_range = range(1, flithos_mean_element_array.shape[1] + 1)
-        mu = flithos_mean_element_array.mean(axis=0)
-        sigma = flithos_mean_element_array.std(axis=0)
-        ax.fill_between(
-            t_range,
-            mu + sigma,
-            mu - sigma,
-            facecolor=sparse_activation_color,
-            alpha=0.3,
-        )
-        p1.append(ax.plot(t_range, mu, color=sparse_activation_color)[0])
-        p2.append(ax.fill(np.nan, np.nan, sparse_activation_color, alpha=0.3)[0])
-    ax.legend(
-        [
-            (p2[0], p1[0]),
-            (p2[1], p1[1]),
-            (p2[2], p1[2]),
-            (p2[3], p1[3]),
-            (p2[4], p1[4]),
-        ],
-        sparse_activation_names,
-        fontsize=12,
-        loc="lower right",
-    )
-    plt.xlabel("$m$")
-    plt.ylabel("$\\bar\\varphi$")
-    plt.autoscale(enable=True, axis="x", tight=True)
-    plt.ylim((0, 2.5))
-    plt.grid(visible=True)
-    ax.xaxis.set_major_locator(MaxNLocator(integer=True))
-    plt.savefig(work_dir / "mean-flithos-variable-kernel-size-list.png")
-    plt.close()
+        fig, ax = plt.subplots(constrained_layout=True, figsize=(6, 6))
+        handles = []
+        x = range(1, values.shape[-1] + 1)
+        for color, series in zip(sparse_activation_colors, values, strict=True):
+            mu, sigma = series.mean(axis=0), series.std(axis=0)
+            ax.fill_between(x, mu + sigma, mu - sigma, facecolor=color, alpha=0.3)
+            line = ax.plot(x, mu, color=color)[0]
+            band = ax.fill(np.nan, np.nan, color, alpha=0.3)[0]
+            handles.append((band, line))
+        ax.legend(handles, _ACTIVATION_NAMES, fontsize=12, loc=legend_position)
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel("$\\bar\\varphi$")
+        ax.autoscale(enable=True, axis="x", tight=True)
+        ax.set_ylim((0, 2.5))
+        ax.grid(visible=True)
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+        fig.savefig(work_dir / filename)
+        plt.close(fig)
     fig = plt.figure(constrained_layout=True, figsize=(6, 6))
     fig_legend = plt.figure()
     ax = fig.add_subplot(111)
@@ -1311,7 +1214,7 @@ def _generate_manuscript(work_dir: Path, dataset_dir: Path, *, smoke: bool) -> N
     )
     line2d_list = []
     for sparse_activation_name, sparse_activation_color in zip(
-        sparse_activation_names,
+        _ACTIVATION_NAMES,
         sparse_activation_colors,
         strict=True,
     ):
@@ -1330,11 +1233,7 @@ def _generate_manuscript(work_dir: Path, dataset_dir: Path, *, smoke: bool) -> N
         worse_cr_than_original_data_patch,
         worse_l_than_constant_prediction_patch,
         varphi_less_than_one_patch,
-        line2d_list[0],
-        line2d_list[1],
-        line2d_list[2],
-        line2d_list[3],
-        line2d_list[4],
+        *line2d_list,
     ]
     fig_legend.legend(handles=legend_handle_list, fontsize=22, loc="upper center")
     plt.savefig(work_dir / "legend.png")
@@ -1379,533 +1278,15 @@ def _generate_manuscript(work_dir: Path, dataset_dir: Path, *, smoke: bool) -> N
     plt.grid(visible=True)
     plt.savefig(work_dir / "crrl-density-plot.png")
     plt.close()
-    batch_size = 64
-    lr = 0.01
-    uci_epilepsy_train = _UCIEpilepsy("train")
-    dataloader_train = DataLoader(
-        dataset=uci_epilepsy_train,
-        batch_size=batch_size,
-        sampler=SubsetRandomSampler(uci_epilepsy_train_range),
-    )
-    uci_epilepsy_validation = _UCIEpilepsy("validation")
-    dataloader_validation = DataLoader(
-        dataset=uci_epilepsy_validation,
-        batch_size=batch_size,
-        sampler=SubsetRandomSampler(uci_epilepsy_validation_range),
-    )
-    uci_epilepsy_test = _UCIEpilepsy("test")
-    dataloader_test = DataLoader(
-        dataset=uci_epilepsy_test,
-        batch_size=batch_size,
-        sampler=SubsetRandomSampler(uci_epilepsy_test_range),
-    )
-    model_supervised_best = None
-    num_predictions_correct = 0
-    num_predictions = 0
-    accuracy_best = 0.0
-    num_classes = len(set(uci_epilepsy_train.classes.tolist()))
-    model_supervised = _CNN(num_classes).to(device)
-    optimizer = optim.Adam(model_supervised.parameters(), lr=lr)
-    for _ in range(num_epochs):
-        model_supervised.train()
-        for batch_signals, batch_targets in dataloader_train:
-            signals = batch_signals.to(device)
-            targets = batch_targets.to(device)
-            outputs = model_supervised(signals)
-            classification_loss = functional.cross_entropy(outputs, targets)
-            optimizer.zero_grad()
-            torch.autograd.backward(classification_loss)
-            optimizer.step()
-        num_predictions_correct = 0
-        num_predictions = 0
-        model_supervised.eval()
-        with torch.no_grad():
-            for batch_signals, batch_targets in dataloader_validation:
-                signals = batch_signals.to(device)
-                targets = batch_targets.to(device)
-                outputs = model_supervised(signals)
-                prediction = outputs.argmax(dim=1)
-                num_predictions_correct += int((prediction == targets).sum().item())
-                num_predictions += outputs.shape[0]
-        accuracy = _accuracy(num_predictions_correct, num_predictions)
-        if accuracy_best < accuracy:
-            model_supervised_best = model_supervised
-            accuracy_best = accuracy
-    if model_supervised_best is None:
-        msg = "No validation checkpoint was selected for UCI epilepsy"
-        raise ValueError(msg)
-    model_supervised.eval()
-    with torch.no_grad():
-        for batch_signals, batch_targets in dataloader_test:
-            signals = batch_signals.to(device)
-            targets = batch_targets.to(device)
-            outputs = model_supervised_best(signals)
-            prediction = outputs.argmax(dim=1)
-            num_predictions_correct += int((prediction == targets).sum().item())
-            num_predictions += outputs.shape[0]
-    accuracy_uci_epilepsy = _accuracy(num_predictions_correct, num_predictions)
-    dataset_name = "UCI-epilepsy"
-    sparse_activations = [
-        nn.Identity,
-        nn.ReLU,
-        TopKAbsolutes1D,
-        ExtremaPoolIndices1D,
-        Extrema1D,
-    ]
-    kernel_sizes_list = [
-        2 * [kernel_size_uci_epilepsy]
-        for kernel_size_uci_epilepsy in kernel_size_uci_epilepsy_range
-    ]
-    batch_size = 64
-    lr = 0.01
-    results_supervised_rows_list = []
-    uci_epilepsy_train = _UCIEpilepsy("train")
-    dataloader_train = DataLoader(
-        dataset=uci_epilepsy_train,
-        batch_size=batch_size,
-        sampler=SubsetRandomSampler(uci_epilepsy_train_range),
-    )
-    uci_epilepsy_validation = _UCIEpilepsy("validation")
-    dataloader_validation = DataLoader(
-        dataset=uci_epilepsy_validation,
-        sampler=SubsetRandomSampler(uci_epilepsy_validation_range),
-    )
-    uci_epilepsy_test = _UCIEpilepsy("test")
-    dataloader_test = DataLoader(
-        dataset=uci_epilepsy_test,
-        sampler=SubsetRandomSampler(uci_epilepsy_test_range),
-    )
-    figure_kernel_size_1d = 10
-    for kernel_sizes in kernel_sizes_list:
-        results_supervised_rows = []
-        for sparse_activation, sparse_activation_name in zip(
-            sparse_activations,
-            sparse_activation_names,
-            strict=True,
-        ):
-            if sparse_activation == TopKAbsolutes1D:
-                sparsity_densities = [
-                    int(uci_epilepsy_test.signal.shape[-1] / kernel_size)
-                    for kernel_size in kernel_sizes
-                ]
-            elif sparse_activation == Extrema1D:
-                sparsity_densities = [
-                    max(1, min(999, kernel_size - 2)) for kernel_size in kernel_sizes
-                ]
-            else:
-                sparsity_densities = kernel_sizes
-            sparse_activation_list = _make_sparse_activations(
-                sparse_activation, sparsity_densities
+    accuracies = {}
+    for dataset_name in ("UCI-epilepsy", "MNIST", "FashionMNIST"):
+        accuracies[f"{dataset_name.lower()}-supervised-accuracy"] = (
+            _supervised_experiment(
+                dataset_name, work_dir, dataset_dir, device, smoke=smoke
             )
-            san1d_model = SAN1d(kernel_sizes, sparse_activation_list).to(device)
-            optimizer = optim.Adam(san1d_model.parameters(), lr=lr)
-            model_epoch_best = None
-            flithos_epoch_mean_best = float("inf")
-            for _ in range(num_epochs):
-                _train_model_unsupervised(
-                    dataloader_train,
-                    san1d_model,
-                    optimizer,
-                    device,
-                )
-                flithos_epoch, *_ = _validate_or_test_model_unsupervised(
-                    dataloader_validation,
-                    san1d_model,
-                    device,
-                )
-                if flithos_epoch.mean() < flithos_epoch_mean_best:
-                    model_epoch_best = san1d_model
-                    flithos_epoch_mean_best = flithos_epoch.mean()
-            if model_epoch_best is None:
-                msg = "No finite validation score selected a 1D checkpoint"
-                raise ValueError(msg)
-            for weights_kernel in san1d_model.weights_kernels:
-                weights_kernel.requires_grad_(requires_grad=False)
-            best_pair = None
-            flithos_epoch_mean_best = float("inf")
-            model_supervised = _CNN(num_classes).to(device).to(device)
-            optimizer = optim.Adam(model_supervised.parameters(), lr=lr)
-            for _ in range(num_epochs):
-                _train_model_supervised(
-                    dataloader_train,
-                    model_supervised,
-                    model_epoch_best,
-                    optimizer,
-                    device,
-                )
-                flithos_epoch, *_ = _validate_or_test_model_unsupervised(
-                    dataloader_validation,
-                    model_epoch_best,
-                    device,
-                )
-                if flithos_epoch.mean() < flithos_epoch_mean_best:
-                    best_pair = (model_supervised, model_epoch_best)
-                    flithos_epoch_mean_best = flithos_epoch.mean()
-            if best_pair is None:
-                msg = "No supervised 1D checkpoint was selected"
-                raise ValueError(msg)
-            model_supervised_best, model_best = best_pair
-            flithos, inverse_compression_ratio, reconstruction_loss, accuracy = (
-                _validate_or_test_model_supervised(
-                    dataloader_test,
-                    model_supervised_best,
-                    model_best,
-                    device,
-                )
-            )
-            results_supervised_rows.extend(
-                [
-                    inverse_compression_ratio.mean(),
-                    reconstruction_loss.mean(),
-                    flithos.mean(),
-                    accuracy - accuracy_uci_epilepsy,
-                ],
-            )
-            if kernel_sizes[0] == figure_kernel_size_1d:
-                _save_images_1d(
-                    uci_epilepsy_test[0][0][0],
-                    work_dir / dataset_name,
-                    model_best,
-                    sparse_activation_name.lower().replace(" ", "-"),
-                    kernel_sizes[0],
-                )
-        results_supervised_rows_list.append(results_supervised_rows)
-    header = [
-        "$CR^{-1}$",
-        "$\\tilde{\\mathcal{L}}$",
-        "$\\bar\\varphi$",
-        "A\\textsubscript{$\\pm$\\%}",
-    ]
-    columns = pd.MultiIndex.from_product([sparse_activation_names, header])
-    results_supervised_df = pd.DataFrame(
-        results_supervised_rows_list,
-        columns=columns,
-        index=kernel_size_uci_epilepsy_range,
-    )
-    results_supervised_df.index.names = ["$m$"]
-    styler = results_supervised_df.style
-    styler.format(
-        precision=2,
-        formatter={
-            columns[3]: "{:.1f}",
-            columns[7]: "{:.1f}",
-            columns[11]: "{:.1f}",
-            columns[15]: "{:.1f}",
-            columns[19]: "{:.1f}",
-        },
-    )
-    styler.to_latex(
-        work_dir / "table-uci-epilepsy-supervised.tex",
-        hrules=True,
-        multicol_align="c",
-    )
-    dataset_names = ["MNIST", "FashionMNIST"]
-    num_classes = 10
-    sample_data_shape = [28, 28]
-    if smoke:
-        dataset_list = [
-            [
-                FakeData(
-                    60000,
-                    image_size=(1, 28, 28),
-                    num_classes=num_classes,
-                    transform=ToTensor(),
-                ),
-                FakeData(
-                    10000,
-                    image_size=(1, 28, 28),
-                    num_classes=num_classes,
-                    transform=ToTensor(),
-                ),
-            ],
-            [
-                FakeData(
-                    60000,
-                    image_size=(1, 28, 28),
-                    num_classes=num_classes,
-                    transform=ToTensor(),
-                ),
-                FakeData(
-                    10000,
-                    image_size=(1, 28, 28),
-                    num_classes=num_classes,
-                    transform=ToTensor(),
-                ),
-            ],
-        ]
-    else:
-        dataset_list = [
-            [
-                MNIST(dataset_dir, download=True, train=True, transform=ToTensor()),
-                MNIST(dataset_dir, train=False, transform=ToTensor()),
-            ],
-            [
-                FashionMNIST(
-                    dataset_dir,
-                    download=True,
-                    train=True,
-                    transform=ToTensor(),
-                ),
-                FashionMNIST(dataset_dir, train=False, transform=ToTensor()),
-            ],
-        ]
-    accuracies_mnist_fashionmnist_supervised = []
-    for dataset_name_index, (
-        dataset_name,
-        dataset,
-        kernel_size_mnist_fashionmnist_range,
-        mnist_fashionmnist_train_range,
-        mnist_fashionmnist_validation_range,
-        mnist_fashionmnist_test_range,
-    ) in enumerate(
-        zip(
-            dataset_names,
-            dataset_list,
-            kernel_size_mnist_fashionmnist_ranges,
-            mnist_fashionmnist_train_ranges,
-            mnist_fashionmnist_validation_ranges,
-            mnist_fashionmnist_test_ranges,
-            strict=True,
-        ),
-    ):
-        dataset_train_validation = dataset[0]
-        dataset_test = dataset[1]
-        batch_size = 64
-        lr = 0.01
-        dataloader_train = DataLoader(
-            dataset_train_validation,
-            batch_size=batch_size,
-            sampler=SubsetRandomSampler(mnist_fashionmnist_train_range),
         )
-        dataloader_validation = DataLoader(
-            dataset_train_validation,
-            sampler=SubsetRandomSampler(mnist_fashionmnist_validation_range),
-            batch_size=batch_size,
-        )
-        dataloader_test = DataLoader(
-            dataset_test,
-            sampler=SubsetRandomSampler(mnist_fashionmnist_test_range),
-        )
-        fnn_model_supervised_best = None
-        num_predictions_correct = 0
-        num_predictions = 0
-        accuracy_best = 0
-        fnn_model_supervised = _FNN(num_classes, sample_data_shape).to(device)
-        optimizer = optim.Adam(fnn_model_supervised.parameters(), lr=lr)
-        for _ in range(num_epochs):
-            fnn_model_supervised.train()
-            for batch_images, batch_targets in dataloader_train:
-                images = batch_images.to(device)
-                targets = batch_targets.to(device)
-                outputs = fnn_model_supervised(images)
-                classification_loss = functional.cross_entropy(outputs, targets)
-                optimizer.zero_grad()
-                torch.autograd.backward(classification_loss)
-                optimizer.step()
-            num_predictions_correct = 0
-            num_predictions = 0
-            fnn_model_supervised.eval()
-            with torch.no_grad():
-                for batch_images, batch_targets in dataloader_validation:
-                    images = batch_images.to(device)
-                    targets = batch_targets.to(device)
-                    outputs = fnn_model_supervised(images)
-                    prediction = outputs.argmax(dim=1)
-                    num_predictions_correct += int((prediction == targets).sum().item())
-                    num_predictions += outputs.shape[0]
-            accuracy = _accuracy(num_predictions_correct, num_predictions)
-            if accuracy_best <= accuracy:
-                fnn_model_supervised_best = fnn_model_supervised
-                accuracy_best = accuracy
-        if fnn_model_supervised_best is None:
-            msg = "No image classifier checkpoint was selected"
-            raise ValueError(msg)
-        fnn_model_supervised.eval()
-        with torch.no_grad():
-            for batch_images, batch_targets in dataloader_test:
-                images = batch_images.to(device)
-                targets = batch_targets.to(device)
-                outputs = fnn_model_supervised_best(images)
-                prediction = outputs.argmax(dim=1)
-                num_predictions_correct += int((prediction == targets).sum().item())
-                num_predictions += outputs.shape[0]
-        accuracies_mnist_fashionmnist_supervised.append(
-            _accuracy(num_predictions_correct, num_predictions),
-        )
-        sparse_activations = [
-            nn.Identity,
-            nn.ReLU,
-            TopKAbsolutes2D,
-            ExtremaPoolIndices2D,
-            Extrema2D,
-        ]
-        kernel_sizes_list = [
-            2 * [int(kernel_size_mnist_fashionmnist)]
-            for kernel_size_mnist_fashionmnist in kernel_size_mnist_fashionmnist_range
-        ]
-        batch_size = 64
-        lr = 0.01
-        results_supervised_rows_list = []
-        dataloader_train = DataLoader(
-            dataset_train_validation,
-            batch_size=batch_size,
-            sampler=SubsetRandomSampler(mnist_fashionmnist_train_range),
-        )
-        dataloader_validation = DataLoader(
-            dataset_train_validation,
-            sampler=SubsetRandomSampler(mnist_fashionmnist_validation_range),
-        )
-        dataloader_test = DataLoader(
-            dataset_test,
-            sampler=SubsetRandomSampler(mnist_fashionmnist_test_range),
-        )
-        figure_kernel_size_2d = 4
-        for kernel_sizes in kernel_sizes_list:
-            results_supervised_rows = []
-            for sparse_activation, sparse_activation_name in zip(
-                sparse_activations,
-                sparse_activation_names,
-                strict=True,
-            ):
-                if sparse_activation == TopKAbsolutes2D:
-                    sparsity_densities = [
-                        int(sample_data_shape[0] / kernel_size) ** 2
-                        for kernel_size in kernel_sizes
-                    ]
-                elif sparse_activation == Extrema2D:
-                    extrema_densities = [
-                        max(1, min(999, kernel_size - 2))
-                        for kernel_size in kernel_sizes
-                    ]
-                    sparsity_densities = [
-                        [sparsity_density, sparsity_density]
-                        for sparsity_density in extrema_densities
-                    ]
-                else:
-                    sparsity_densities = kernel_sizes
-                sparse_activation_list = _make_sparse_activations(
-                    sparse_activation, sparsity_densities
-                )
-                san2d_model = SAN2d(kernel_sizes, sparse_activation_list).to(device)
-                optimizer = optim.Adam(san2d_model.parameters(), lr=lr)
-                san2d_model_epoch_best = None
-                flithos_epoch_mean_best = float("inf")
-                for _ in range(num_epochs):
-                    _train_model_unsupervised(
-                        dataloader_train,
-                        san2d_model,
-                        optimizer,
-                        device,
-                    )
-                    flithos_epoch, *_ = _validate_or_test_model_unsupervised(
-                        dataloader_validation,
-                        san2d_model,
-                        device,
-                    )
-                    if flithos_epoch.mean() < flithos_epoch_mean_best:
-                        san2d_model_epoch_best = san2d_model
-                        flithos_epoch_mean_best = flithos_epoch.mean()
-                if san2d_model_epoch_best is None:
-                    msg = "No finite validation score selected a 2D checkpoint"
-                    raise ValueError(msg)
-                for weights_kernel in san2d_model.weights_kernels:
-                    weights_kernel.requires_grad_(requires_grad=False)
-                best_image_pair = None
-                flithos_epoch_mean_best = float("inf")
-                fnn_model_supervised = _FNN(num_classes, sample_data_shape).to(device)
-                optimizer = optim.Adam(fnn_model_supervised.parameters(), lr=lr)
-                for _ in range(num_epochs):
-                    _train_model_supervised(
-                        dataloader_train,
-                        fnn_model_supervised,
-                        san2d_model_epoch_best,
-                        optimizer,
-                        device,
-                    )
-                    flithos_epoch, *_ = _validate_or_test_model_unsupervised(
-                        dataloader_validation,
-                        san2d_model_epoch_best,
-                        device,
-                    )
-                    if flithos_epoch.mean() < flithos_epoch_mean_best:
-                        best_image_pair = (fnn_model_supervised, san2d_model_epoch_best)
-                        flithos_epoch_mean_best = flithos_epoch.mean()
-                if best_image_pair is None:
-                    msg = "No supervised 2D checkpoint was selected"
-                    raise ValueError(msg)
-                fnn_model_supervised_best, san2d_model_best = best_image_pair
-                flithos, inverse_compression_ratio, reconstruction_loss, accuracy = (
-                    _validate_or_test_model_supervised(
-                        dataloader_test,
-                        fnn_model_supervised_best,
-                        san2d_model_best,
-                        device,
-                    )
-                )
-                results_supervised_rows.extend(
-                    [
-                        inverse_compression_ratio.mean(),
-                        reconstruction_loss.mean(),
-                        flithos.mean(),
-                        accuracy
-                        - accuracies_mnist_fashionmnist_supervised[dataset_name_index],
-                    ],
-                )
-                if kernel_sizes[0] == figure_kernel_size_2d:
-                    _save_images_2d(
-                        dataset_test[0][0][0],
-                        work_dir / dataset_name,
-                        san2d_model_best,
-                        sparse_activation_name.lower().replace(" ", "-"),
-                    )
-            results_supervised_rows_list.append(results_supervised_rows)
-        header = [
-            "$CR^{-1}$",
-            "$\\tilde{\\mathcal{L}}$",
-            "$\\bar\\varphi$",
-            "A\\textsubscript{$\\pm$\\%}",
-        ]
-        columns = pd.MultiIndex.from_product([sparse_activation_names, header])
-        results_supervised_df = pd.DataFrame(
-            results_supervised_rows_list,
-            columns=columns,
-            index=kernel_size_mnist_fashionmnist_range,
-        )
-        results_supervised_df.index.names = ["$m$"]
-        styler = results_supervised_df.style
-        styler.format(
-            precision=2,
-            formatter={
-                columns[3]: "{:.1f}",
-                columns[7]: "{:.1f}",
-                columns[11]: "{:.1f}",
-                columns[15]: "{:.1f}",
-                columns[19]: "{:.1f}",
-            },
-        )
-        styler.to_latex(
-            work_dir / f"table-{dataset_name.lower()}-supervised.tex",
-            hrules=True,
-            multicol_align="c",
-        )
-    keys_values_df = pd.DataFrame(
-        {
-            "key": [
-                "uci-epilepsy-supervised-accuracy",
-                "mnist-supervised-accuracy",
-                "fashionmnist-supervised-accuracy",
-            ],
-            "value": [
-                accuracy_uci_epilepsy,
-                accuracies_mnist_fashionmnist_supervised[0],
-                accuracies_mnist_fashionmnist_supervised[1],
-            ],
-        },
-    )
-    keys_values_df.to_csv(
-        work_dir / "keys-values.csv",
-        index=False,
-        float_format="%.2f",
+    pd.DataFrame(accuracies.items(), columns=["key", "value"]).to_csv(
+        work_dir / "keys-values.csv", index=False, float_format="%.2f"
     )
     compile_pdf(_RESOURCE_PATH, work_dir)
 
